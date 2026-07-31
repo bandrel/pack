@@ -13,6 +13,7 @@
 # Please see the attached LICENSE file for additional licensing information.
 
 import argparse
+import os
 import queue
 import signal
 import multiprocessing
@@ -31,6 +32,7 @@ VERSION = "0.0.5"
 
 # Testing rules with hashcat --stdout
 HASHCAT_PATH = "hashcat/"
+HASHCAT_BINARY = "hashcat"
 
 
 # Minimal queue-like sink that prints items instead of enqueueing them. Used by
@@ -87,6 +89,7 @@ class RuleGen:
         self.debug = False
         self.word = None  # Custom word to use.
         self.quiet = False
+        self.hashcat = False  # Verify each generated rule with hashcat --stdout.
 
         ########################################################################
         # Word and Rule Statistics
@@ -552,9 +555,13 @@ class RuleGen:
     @staticmethod
     def int_to_hashcat(n):
         if n < 10:
-            return n
-        else:
+            return str(n)
+        elif n < 36:
             return chr(65 + n - 10)
+        else:
+            # Beyond 'Z' there is no encoding; emitting the next ASCII
+            # character would produce a rule that quietly does the wrong thing.
+            raise ValueError("hashcat position %d exceeds the 0-9A-Z range" % n)
 
     @staticmethod
     def hashcat_to_int(n):
@@ -610,6 +617,10 @@ class RuleGen:
 
             if rule_length <= self.max_rule_len:
                 hashcat_rules_collection.append(hashcat_rule)
+
+                # --maxrules caps how many rules we keep per source word.
+                if self.max_rules and len(hashcat_rules_collection) >= self.max_rules:
+                    break
 
         return hashcat_rules_collection
 
@@ -995,9 +1006,13 @@ class RuleGen:
                         break
 
                 if rule_length <= self.max_rule_len:
-                    hashcat_rule_str = " ".join(hashcat_rule + word["pre_rule"] or [':'])
+                    full_rule = hashcat_rule + word["pre_rule"] or [':']
+                    hashcat_rule_str = " ".join(full_rule)
                     if self.verbose:
                         print("[+] %s => %s => %s" % (word["suggestion"], hashcat_rule_str, password))
+
+                    if self.hashcat:
+                        self.verify_hashcat_rules(word["suggestion"], full_rule, password)
 
                     rules_queue.put(hashcat_rule_str)
 
@@ -1210,41 +1225,54 @@ class RuleGen:
         #       optimal way.
         with open("%s.rule" % self.basename, 'r') as rules_file:
             rules_counter = Counter(rules_file)
-        rule_counter_total = sum(rules_counter.values())
 
         print("\n[*] Top 10 rules")
         with open("%s-sorted.rule" % self.basename, 'w') as rules_sorted_file:
-            for rules_i, (rule, count) in enumerate(rules_counter.most_common()):
-                rules_sorted_file.write(rule)
-                if rules_i < 10:
-                    print("[+] %s - %d (%0.2f%%)" % (rule.rstrip('\r\n'), count, count * 100 / rule_counter_total))
+            for (rule, count, share) in self.print_top10(rules_counter, rules_sorted_file):
+                print("[+] %s - %d (%0.2f%%)" % (rule, count, share))
 
         with open("%s.word" % self.basename, 'r') as words_file:
             words_counter = Counter(words_file)
-        word_counter_total = sum(words_counter.values())
 
         print("\n[*] Top 10 words")
         with open("%s-sorted.word" % self.basename, 'w') as words_sorted_file:
-            for words_i, (word, count) in enumerate(words_counter.most_common()):
-                words_sorted_file.write(word)
-                if words_i < 10:
-                    print("[+] %s - %d (%0.2f%%)" % (word.rstrip('\r\n'), count, count * 100 / word_counter_total))
+            for (word, count, share) in self.print_top10(words_counter, words_sorted_file):
+                print("[+] %s - %d (%0.2f%%)" % (word, count, share))
+
+    @staticmethod
+    def print_top10(counter, sorted_file):
+        """ Write every entry to sorted_file in frequency order and return the
+        top ten as (value, count, percent). The percentage is relative to this
+        counter's own total: rules and words are separate populations. """
+        total = sum(counter.values())
+        top = []
+        for i, (value, count) in enumerate(counter.most_common()):
+            sorted_file.write(value)
+            if i < 10:
+                top.append((value.rstrip('\r\n'), count, count * 100 / total if total else 0.0))
+        return top
 
     ############################################################################
     def verify_hashcat_rules(self, word, rules, password):
 
-        f = open("%s/test.rule" % HASHCAT_PATH, 'w')
-        f.write(" ".join(rules))
-        f.close()
+        binary = os.path.join(HASHCAT_PATH, HASHCAT_BINARY)
+        if not os.path.isfile(binary):
+            raise RuntimeError(
+                "--hashcat needs the hashcat binary at %s. Set HASHCAT_PATH / "
+                "HASHCAT_BINARY in rulegen.py to match your install." % binary)
 
-        f = open("%s/test.word" % HASHCAT_PATH, 'w')
-        f.write(word)
-        f.close()
+        rule_path = os.path.join(HASHCAT_PATH, "test.rule")
+        word_path = os.path.join(HASHCAT_PATH, "test.word")
 
-        p = subprocess.Popen(["%s/hashcat-cli64.bin" % HASHCAT_PATH, "-r", "%s/test.rule" % HASHCAT_PATH, "--stdout",
-                              "%s/test.word" % HASHCAT_PATH], stdout=subprocess.PIPE)
+        with open(rule_path, 'w') as f:
+            f.write(" ".join(rules))
+
+        with open(word_path, 'w') as f:
+            f.write(word)
+
+        p = subprocess.Popen([binary, "-r", rule_path, "--stdout", word_path], stdout=subprocess.PIPE)
         out, err = p.communicate()
-        out = out.strip()
+        out = out.decode('latin-1').strip()
 
         if out == password:
             hashcat_rules_str = " ".join(rules or [':'])

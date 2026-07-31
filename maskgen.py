@@ -48,7 +48,7 @@ class MaskGen:
         self.total_occurrence = 0
 
     def getcomplexity(self, mask):
-        """ Return mask complexity. """
+        """ Return mask complexity, or None if the mask cannot be costed. """
         count = 1
         for char in mask[1:].split("?"):
             if char == "l":
@@ -74,7 +74,11 @@ class MaskGen:
             elif char == "4" and self.customcharset4len is not None:
                 count *= self.customcharset4len
             else:
+                # An uncostable token (a literal, or ?1-?4 with no declared
+                # length) would silently understate complexity and runtime, so
+                # refuse the mask instead of guessing.
                 print("[!] Error, unknown mask ?%s in a mask %s" % (char, mask))
+                return None
 
         return count
 
@@ -91,9 +95,22 @@ class MaskGen:
                 mask_occurrence = int(occurrence)
                 mask_length = len(mask) // 2
                 mask_complexity = self.getcomplexity(mask)
-                mask_time = mask_complexity // self.pps
+
+                if mask_complexity is None:
+                    print("[!] Skipping mask %s: complexity cannot be determined." % mask)
+                    continue
+
+                mask_time = mask_complexity / self.pps
 
                 self.total_occurrence += mask_occurrence
+
+                # A mask repeated across input files accumulates occurrences;
+                # otherwise coverage is reported against a total it can never
+                # reach.
+                if mask in self.masks:
+                    self.masks[mask]['occurrence'] += mask_occurrence
+                    self.masks[mask]['optindex'] = 1 - (mask_complexity / self.masks[mask]['occurrence'])
+                    continue
 
                 # Apply filters based on occurrence, length, complexity and time
                 if (self.minoccurrence is None or mask_occurrence >= self.minoccurrence) and \
@@ -108,9 +125,11 @@ class MaskGen:
                     self.masks[mask] = dict()
                     self.masks[mask]['length'] = mask_length
                     self.masks[mask]['occurrence'] = mask_occurrence
+                    self.masks[mask]['complexity_raw'] = mask_complexity
+                    # Negated so that reverse-sorting yields cheapest-first.
                     self.masks[mask]['complexity'] = 1 - mask_complexity
                     self.masks[mask]['time'] = mask_time
-                    self.masks[mask]['optindex'] = 1 - (mask_complexity // mask_occurrence)
+                    self.masks[mask]['optindex'] = 1 - (mask_complexity / mask_occurrence)
 
     def generate_masks(self, sorting_mode):
         """ Generate optimal password masks sorted by occurrence, complexity or optindex """
@@ -127,6 +146,12 @@ class MaskGen:
 
         for mask in sorted(self.masks.keys(), key=lambda m: self.masks[m][sorting_mode], reverse=True):
 
+            # Stop before emitting a mask that would overshoot the budget, so
+            # every mask written is one the caller has time to run.
+            if self.target_time is not None and sample_time + self.masks[mask]['time'] > self.target_time:
+                print("[!] Target time exceeded.")
+                break
+
             if self.showmasks:
                 time_human = ">1 year" if self.masks[mask]['time'] > 60*60*24*365 \
                     else str(datetime.timedelta(seconds=self.masks[mask]['time']))
@@ -139,10 +164,6 @@ class MaskGen:
             sample_occurrence += self.masks[mask]['occurrence']
             sample_time += self.masks[mask]['time']
             sample_count += 1
-
-            if self.target_time and sample_time > self.target_time:
-                print("[!] Target time exceeded.")
-                break
 
         coverage = sample_occurrence * 100 // self.total_occurrence if self.total_occurrence else 0
         print("[*] Finished generating masks:")
@@ -181,7 +202,7 @@ class MaskGen:
                 sample_occurrence += self.masks[mask]['occurrence']
                 sample_count += 1
 
-            if self.target_time and total_complexity / self.pps > self.target_time:
+            if self.target_time is not None and total_complexity / self.pps > self.target_time:
                 print("[!] Target time exceeded.")
                 break
 
@@ -267,28 +288,30 @@ def main():
     maskgen = MaskGen()
 
     # Settings
-    if options.target_time:
+    # NOTE: compare against None throughout; a legitimate 0 must not be
+    #       silently discarded as falsey.
+    if options.target_time is not None:
         maskgen.target_time = options.target_time
     if options.output_masks:
         print("[*] Saving generated masks to [%s]" % options.output_masks)
         maskgen.output_file = open(options.output_masks, 'w')
 
     # Filters
-    if options.minlength:
+    if options.minlength is not None:
         maskgen.minlength = options.minlength
-    if options.maxlength:
+    if options.maxlength is not None:
         maskgen.maxlength = options.maxlength
-    if options.mintime:
+    if options.mintime is not None:
         maskgen.mintime = options.mintime
-    if options.maxtime:
+    if options.maxtime is not None:
         maskgen.maxtime = options.maxtime
-    if options.mincomplexity:
+    if options.mincomplexity is not None:
         maskgen.mincomplexity = options.mincomplexity
-    if options.maxcomplexity:
+    if options.maxcomplexity is not None:
         maskgen.maxcomplexity = options.maxcomplexity
-    if options.minoccurrence:
+    if options.minoccurrence is not None:
         maskgen.minoccurrence = options.minoccurrence
-    if options.maxoccurrence:
+    if options.maxoccurrence is not None:
         maskgen.maxoccurrence = options.maxoccurrence
 
     # Custom character set lengths
@@ -298,7 +321,9 @@ def main():
             setattr(maskgen, "customcharset%dlen" % number, length)
 
     # Misc
-    if options.pps:
+    if options.pps is not None:
+        if options.pps <= 0:
+            parser.error("--pps must be greater than 0")
         maskgen.pps = options.pps
     if options.showmasks:
         maskgen.showmasks = options.showmasks

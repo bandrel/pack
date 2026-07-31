@@ -12,6 +12,16 @@ productive candidates first.
 Originally written by Peter Kacherginsky (iphelix). This fork modernizes the
 toolkit for current Python 3.
 
+This is a maintained fork. The original
+([iphelix/pack](https://github.com/iphelix/pack)) is Python 2 and dormant since
+2019; this repository continues from
+[briangillan/pack](https://github.com/briangillan/pack)'s modernization of the
+Python 3 port at [Hydraze/pack](https://github.com/Hydraze/pack). The fixes
+applied on top — including `rulegen` being unable to start at all on macOS and
+Windows — are listed in [CHANGELOG.md](CHANGELOG.md).
+
+Tests live in `tests/` and run with `python3 -m pytest tests/`.
+
 ## What's in the box
 
 | Tool           | Purpose                                                                 |

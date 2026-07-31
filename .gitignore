@@ -9,6 +9,9 @@ dist/
 *.egg-info/
 .eggs/
 
+# Test caches
+.pytest_cache/
+
 # Virtual environments
 .venv/
 venv/
