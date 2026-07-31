@@ -1,6 +1,17 @@
 Password Analysis and Cracking Kit by Peter Kacherginsky (iphelix)
 ==================================================================
 
+This is a maintained fork. The original toolkit by Peter Kacherginsky
+(https://github.com/iphelix/pack) is Python 2 and has been dormant since 2019;
+the Python 3 port by Hydraze (https://github.com/Hydraze/pack) has been dormant
+since 2019 as well. This fork continues from that port with bug fixes. See
+CHANGELOG.md for what has changed.
+
+Requirements: Python 3, and pyenchant for rulegen (`pip install pyenchant`,
+which needs the Enchant library plus an aspell/myspell dictionary).
+
+Tests live in tests/ and run with `python3 -m pytest tests/`.
+
 PACK (Password Analysis and Cracking Toolkit) is a collection of utilities developed to aid in analysis of password lists in order to enhance password cracking through pattern detection of masks, rules, character-sets and other password characteristics. The toolkit generates valid input files for Hashcat family of password crackers.
 
 NOTE: The toolkit itself is not able to crack passwords, but instead designed to make operation of password crackers more efficient.
