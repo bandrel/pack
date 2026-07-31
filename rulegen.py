@@ -13,6 +13,8 @@
 # Please see the attached LICENSE file for additional licensing information.
 
 import argparse
+import queue
+import signal
 import multiprocessing
 import re
 import subprocess
@@ -56,10 +58,13 @@ class RuleGen:
 
         self.threads = threads
 
-        self.enchant_broker = enchant.Broker()
-        self.enchant_broker.set_ordering("*", providers)
+        # Retained so worker processes can rebuild the spell checker; the
+        # native Enchant handles do not survive pickling. See __getstate__.
+        self.language = language
+        self.providers = providers
+        self.custom_wordlist = None
 
-        self.enchant = enchant.Dict(language, self.enchant_broker)
+        self.init_enchant()
 
         # Output options
         self.basename = basename
@@ -98,6 +103,13 @@ class RuleGen:
         self.password_pattern["allspecial"] = re.compile(r'^([^a-z0-9]+)$', re.IGNORECASE)
 
         ########################################################################
+        self.build_rule_engine()
+
+    def build_rule_engine(self):
+        """ Construct the hashcat rule table, the leet-speak map and the
+        preanalysis rules. Separated from __init__ so a worker process can
+        rebuild them after unpickling; see __getstate__. """
+
         # Hashcat Rules Engine
         self.hashcat_rule = dict()
 
@@ -250,6 +262,36 @@ class RuleGen:
         # self.preanalysis_rules.append((['}'],self.hashcat_rule['{'])) # Rotate right
 
     ############################################################################
+    # Process boundary support
+    #
+    # multiprocessing uses the 'spawn' start method on macOS and Windows, which
+    # pickles this object to reach the worker. The rule engine is a dict of
+    # lambdas and the spell checker is a native handle, so neither can be
+    # pickled; both are cheap to rebuild, so drop them and reconstruct in the
+    # child. Without this, rulegen cannot start a single worker there.
+    def init_enchant(self):
+        self.enchant_broker = enchant.Broker()
+        self.enchant_broker.set_ordering("*", self.providers)
+
+        if self.custom_wordlist:
+            self.enchant = enchant.request_pwl_dict(self.custom_wordlist)
+        else:
+            self.enchant = enchant.Dict(self.language, self.enchant_broker)
+
+    UNPICKLABLE = ("hashcat_rule", "preanalysis_rules", "enchant", "enchant_broker")
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for key in self.UNPICKLABLE:
+            state.pop(key, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.init_enchant()
+        RuleGen.build_rule_engine(self)
+
+    ############################################################################
     # Calculate Levenshtein edit path matrix
     @staticmethod
     def levenshtein(word, password):
@@ -374,6 +416,9 @@ class RuleGen:
             return paths
 
     def load_custom_wordlist(self, wordlist_file):
+        # Recorded so worker processes rebuild the same dictionary rather than
+        # silently falling back to the system one.
+        self.custom_wordlist = wordlist_file
         self.enchant = enchant.request_pwl_dict(wordlist_file)
 
     def generate_words(self, password):
@@ -926,6 +971,11 @@ class RuleGen:
         best_found_rule_length = 9999
 
         # Sorted list based on rule length
+        # A source word can end up with no usable rules at all (for example
+        # when every candidate exceeds --maxrulelen). Such words have nothing
+        # to contribute and must not be indexed into.
+        words = [w for w in words if w["hashcat_rules"]]
+
         for word in sorted(words, key=lambda w: len(w["hashcat_rules"][0])):
 
             words_queue.put(word["suggestion"])
@@ -1022,6 +1072,52 @@ class RuleGen:
         if self.debug:
             print("[*] Word worker stopped.")
 
+    @staticmethod
+    def send_death_pills(target_queue, count, timeout=30):
+        """ Deliver `count` death pills, retrying while the queue is full.
+
+        passwords_queue is bounded, so on an early exit it is typically full.
+        Giving up on the first Full leaves workers blocked on an empty get()
+        forever and turns shutdown into a wait for the terminate fallback.
+        Consumers are still draining, so a retry succeeds shortly.
+        """
+        deadline = time.time() + timeout
+        remaining = count
+        while remaining and time.time() < deadline:
+            try:
+                target_queue.put(None, timeout=1)
+                remaining -= 1
+            except queue.Full:
+                continue
+        return count - remaining
+
+    @staticmethod
+    def stop_procs(procs, label, debug=False):
+        for proc in procs:
+            proc.join(timeout=15)
+            if proc.is_alive():
+                if debug:
+                    print("[!] %s did not stop on its own; terminating." % label)
+                proc.terminate()
+                proc.join(timeout=5)
+
+    def shutdown(self, pw_procs, writer_procs, passwords_queue, rules_queue, words_queue):
+        """ Stop the analysis workers, then the writers, in that order.
+
+        The ordering matters: a writer that stops while a worker is still
+        producing loses the tail of the analysis, so each stage is only given
+        its death pill once the stage feeding it has fully exited.
+        """
+        self.send_death_pills(passwords_queue, len(pw_procs))
+        self.stop_procs(pw_procs, "Password analysis worker", self.debug)
+
+        self.send_death_pills(rules_queue, 1)
+        self.send_death_pills(words_queue, 1)
+
+        # Wait for the writers so the output files are flushed and closed
+        # before anything reads them back.
+        self.stop_procs(writer_procs, "Output writer", self.debug)
+
     # Analyze passwords file
     def analyze_passwords_file(self, passwords_file):
         """ Analyze provided passwords file. """
@@ -1035,11 +1131,15 @@ class RuleGen:
         words_queue = multiprocessing.Queue()
 
         # Start workers
-        for i in range(self.threads):
-            multiprocessing.Process(target=self.password_worker,
-                                    args=(i, passwords_queue, rules_queue, words_queue)).start()
-        multiprocessing.Process(target=self.rule_worker, args=(rules_queue, "%s.rule" % self.basename)).start()
-        multiprocessing.Process(target=self.word_worker, args=(words_queue, "%s.word" % self.basename)).start()
+        pw_procs = [multiprocessing.Process(target=self.password_worker,
+                                            args=(i, passwords_queue, rules_queue, words_queue))
+                    for i in range(self.threads)]
+        writer_procs = [
+            multiprocessing.Process(target=self.rule_worker, args=(rules_queue, "%s.rule" % self.basename)),
+            multiprocessing.Process(target=self.word_worker, args=(words_queue, "%s.word" % self.basename)),
+        ]
+        for proc in pw_procs + writer_procs:
+            proc.start()
 
         # Continue with the main thread
 
@@ -1048,17 +1148,35 @@ class RuleGen:
         password_count = 0
         analysis_start = time.time()
         segment_start = analysis_start
+        # Ctrl-C is a documented way to end a run early, so treat it as a
+        # request to stop reading rather than an exception. A single SIGINT did
+        # not stop this loop at all, and letting KeyboardInterrupt fire inside a
+        # blocking Queue.put leaves the queue unable to deliver the death pills.
+        stop_reading = False
+
+        def request_stop(signum, frame):
+            nonlocal stop_reading
+            if not stop_reading:
+                stop_reading = True
+                print("\n[!] Rulegen was interrupted; finishing queued work.")
+
+        previous_handler = signal.signal(signal.SIGINT, request_stop)
+
         try:
             for password in f:
+                if stop_reading:
+                    break
+
                 password = password.rstrip('\r\n')
                 if len(password) > 0:
 
                     # Provide analysis time feedback to the user
                     if not self.quiet and password_count != 0 and password_count % 5000 == 0:
-                        segment_time = time.time() - segment_start
+                        now = time.time()
+                        segment_time = now - segment_start
                         print("[*] Processed %d passwords in %.2f seconds at the rate of %.2f p/sec" %
-                              (password_count, segment_start - analysis_start, 5000 / segment_time))
-                        segment_start = time.time()
+                              (password_count, now - analysis_start, 5000 / segment_time))
+                        segment_start = now
 
                     password_count += 1
 
@@ -1066,23 +1184,15 @@ class RuleGen:
                     if self.check_reversible_password(password):
                         passwords_queue.put(password)
 
-        except (KeyboardInterrupt, SystemExit):
+        except SystemExit:
             print("\n[!] Rulegen was interrupted.")
 
-        else:
-            # Signal workers to stop.
-            for i in range(self.threads):
-                passwords_queue.put(None)
-
-                # Wait for all of the queued passwords to finish.
-            while not passwords_queue.empty():
-                time.sleep(1)
-
-            # Signal writers to stop.
-            rules_queue.put(None)
-            words_queue.put(None)
-
-        f.close()
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+            f.close()
+            # Shut down on every path, so an early exit still closes the output
+            # files rather than leaking children and reading a partial file.
+            self.shutdown(pw_procs, writer_procs, passwords_queue, rules_queue, words_queue)
 
         analysis_time = time.time() - analysis_start
         print("[*] Finished processing %d passwords in %.2f seconds at the rate of %.2f p/sec" %

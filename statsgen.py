@@ -224,7 +224,9 @@ class StatsGen:
         print("\n[*] Advanced Masks:")
         for (advancedmask, count) in sorted(iter(self.stats_advancedmasks.items()), key=operator.itemgetter(1),
                                             reverse=True):
-            if count*100//self.filter_counter > 0:
+            # Gated on --hiderare like every other section; the output file
+            # always receives the full set regardless of what is displayed.
+            if not (self.hiderare and count*100//self.filter_counter == 0):
                 print("[+] %25s: %02d%% (%d)" % (advancedmask, count*100//self.filter_counter, count))
 
             if self.output_file:
