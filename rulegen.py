@@ -15,6 +15,8 @@
 import sys
 import re
 import time
+import queue
+import os
 
 import multiprocessing
 import subprocess
@@ -26,6 +28,7 @@ VERSION = "0.0.4"
 
 # Testing rules with hashcat --stdout
 HASHCAT_PATH = "hashcat/"
+HASHCAT_BINARY = "hashcat"
 
 
 # Rule Generator class responsible for the complete cycle of rule generation
@@ -62,6 +65,7 @@ class RuleGen:
         self.debug = False
         self.word = None  # Custom word to use.
         self.quiet = False
+        self.hashcat = False  # Verify each generated rule with hashcat --stdout.
 
         ########################################################################
         # Word and Rule Statistics
@@ -154,7 +158,9 @@ class RuleGen:
         # Delete M characters, starting at position N
         self.hashcat_rule["O"] = lambda x, y, z: x[:y] + x[y + z:]
         # Extracts M characters, starting at position N
-        self.hashcat_rule["'"] = lambda x, y, z: x[y:y+z]
+        # NOTE: keyed "x" per hashcat's xNM; keying it "'" silently replaced
+        #       the truncate rule above and left "x" undefined.
+        self.hashcat_rule["x"] = lambda x, y, z: x[y:y+z]
         # Purge all instances of X
         self.hashcat_rule["@"] = lambda x, y: x.replace(y, '')
 
@@ -487,9 +493,13 @@ class RuleGen:
     @staticmethod
     def int_to_hashcat(n):
         if n < 10:
-            return n
-        else:
+            return str(n)
+        elif n < 36:
             return chr(65 + n - 10)
+        else:
+            # Beyond 'Z' there is no encoding; emitting the next ASCII
+            # character would produce a rule that quietly does the wrong thing.
+            raise ValueError("hashcat position %d exceeds the 0-9A-Z range" % n)
 
     @staticmethod
     def hashcat_to_int(n):
@@ -545,6 +555,10 @@ class RuleGen:
 
             if rule_length <= self.max_rule_len:
                 hashcat_rules_collection.append(hashcat_rule)
+
+                # --maxrules caps how many rules we keep per source word.
+                if self.max_rules and len(hashcat_rules_collection) >= self.max_rules:
+                    break
 
         return hashcat_rules_collection
 
@@ -896,6 +910,11 @@ class RuleGen:
 
         best_found_rule_length = 9999
 
+        # A source word can end up with no usable rules at all (for example
+        # when every candidate exceeds --maxrulelen). Such words have nothing
+        # to contribute and must not be indexed into.
+        words = [w for w in words if w["hashcat_rules"]]
+
         # Sorted list based on rule length
         for word in sorted(words, key=lambda w: len(w["hashcat_rules"][0])):
 
@@ -916,9 +935,13 @@ class RuleGen:
                         break
 
                 if rule_length <= self.max_rule_len:
-                    hashcat_rule_str = " ".join(hashcat_rule + word["pre_rule"] or [':'])
+                    full_rule = hashcat_rule + word["pre_rule"] or [':']
+                    hashcat_rule_str = " ".join(full_rule)
                     if self.verbose:
                         print("[+] %s => %s => %s" % (word["suggestion"], hashcat_rule_str, password))
+
+                    if self.hashcat:
+                        self.verify_hashcat_rules(word["suggestion"], full_rule, password)
 
                     rules_queue.put(hashcat_rule_str)
 
@@ -993,6 +1016,39 @@ class RuleGen:
         if self.debug:
             print("[*] Word worker stopped.")
 
+    @staticmethod
+    def shutdown(pw_procs, writer_procs, passwords_queue, rules_queue, words_queue, interrupted=False):
+        """ Stop the analysis workers, then the writers, in that order.
+
+        The ordering matters: a writer that stops while a worker is still
+        producing loses the tail of the analysis. Each stage is given its death
+        pill only once the stage feeding it has fully exited.
+        """
+        for _ in pw_procs:
+            try:
+                passwords_queue.put(None, timeout=5)
+            except queue.Full:
+                # Workers already gone (Ctrl-C reaches them too); nothing left
+                # to notify.
+                break
+
+        for proc in pw_procs:
+            proc.join(timeout=30 if interrupted else None)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+
+        rules_queue.put(None)
+        words_queue.put(None)
+
+        # Wait for the writers so the output files are flushed and closed
+        # before anything reads them back.
+        for proc in writer_procs:
+            proc.join(timeout=30)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+
     # Analyze passwords file
     def analyze_passwords_file(self, passwords_file):
         """ Analyze provided passwords file. """
@@ -1011,14 +1067,19 @@ class RuleGen:
             pw_procs.append(multiprocessing.Process(target=self.password_worker,
                                     args=(i, passwords_queue, rules_queue, words_queue)))
             pw_procs[i].start()
-        multiprocessing.Process(target=self.rule_worker, args=(rules_queue, "%s.rule" % self.basename)).start()
-        multiprocessing.Process(target=self.word_worker, args=(words_queue, "%s.word" % self.basename)).start()
+        writer_procs = [
+            multiprocessing.Process(target=self.rule_worker, args=(rules_queue, "%s.rule" % self.basename)),
+            multiprocessing.Process(target=self.word_worker, args=(words_queue, "%s.word" % self.basename)),
+        ]
+        for proc in writer_procs:
+            proc.start()
 
         # Continue with the main thread
 
         f = open(passwords_file, 'r', encoding="latin-1", errors='ignore')
 
         password_count = 0
+        interrupted = False
         analysis_start = time.time()
         segment_start = analysis_start
         try:
@@ -1028,10 +1089,11 @@ class RuleGen:
 
                     # Provide analysis time feedback to the user
                     if not self.quiet and password_count != 0 and password_count % 5000 == 0:
-                        segment_time = time.time() - segment_start
+                        now = time.time()
+                        segment_time = now - segment_start
                         print("[*] Processed %d passwords in %.2f seconds at the rate of %.2f p/sec" %
-                              (password_count, segment_start - analysis_start, 5000 / segment_time))
-                        segment_start = time.time()
+                              (password_count, now - analysis_start, 5000 / segment_time))
+                        segment_start = now
 
                     password_count += 1
 
@@ -1040,84 +1102,84 @@ class RuleGen:
                         passwords_queue.put(password)
 
         except (KeyboardInterrupt, SystemExit):
+            interrupted = True
             print("\n[!] Rulegen was interrupted.")
 
-        else:
-            # Signal workers to stop.
-            for i in range(self.threads):
-                passwords_queue.put(None)
-
-            # Wait for all of the queued passwords to finish.
-            for proc in pw_procs:
-                proc.join()
-
-            # Signal writers to stop.
-            rules_queue.put(None)
-            words_queue.put(None)
-
-        f.close()
+        finally:
+            f.close()
+            # Shut down on every path. Ctrl-C is a documented way to end a run,
+            # so it has to drain and close the output files too, not leak the
+            # child processes and read a half-written file.
+            self.shutdown(pw_procs, writer_procs, passwords_queue, rules_queue, words_queue, interrupted)
 
         analysis_time = time.time() - analysis_start
+        rate = password_count / analysis_time if analysis_time else 0.0
         print("[*] Finished processing %d passwords in %.2f seconds at the rate of %.2f p/sec" %
-              (password_count, analysis_time, float(password_count) / analysis_time))
+              (password_count, analysis_time, rate))
+
+        if not password_count:
+            print("[!] No passwords were processed; nothing to report.")
+            return
+
+        def share(n):
+            return n * 100.0 / password_count
 
         print("[*] Generating statistics for [%s] rules and words." % self.basename)
         print("[-] Skipped %d all numeric passwords (%0.2f%%)" %
-              (self.numeric_stats_total, float(self.numeric_stats_total) * 100.0 / float(password_count)))
+              (self.numeric_stats_total, share(self.numeric_stats_total)))
         print("[-] Skipped %d passwords with less than 25%% alpha characters (%0.2f%%)" %
-              (self.special_stats_total, float(self.special_stats_total) * 100.0 / float(password_count)))
+              (self.special_stats_total, share(self.special_stats_total)))
         print("[-] Skipped %d passwords with non ascii characters (%0.2f%%)" %
-              (self.foreign_stats_total, float(self.foreign_stats_total) * 100.0 / float(password_count)))
+              (self.foreign_stats_total, share(self.foreign_stats_total)))
 
-        # TODO: Counter breaks on large files. uniq -c | sort -rn is still the most 
+        # TODO: Counter breaks on large files. uniq -c | sort -rn is still the most
         #       optimal way.
-        rules_file = open("%s.rule" % self.basename, 'r')
-        rules_sorted_file = open("%s-sorted.rule" % self.basename, 'w')
-        rules_counter = Counter(rules_file)
-        rule_counter_total = sum(rules_counter.values())
+        with open("%s.rule" % self.basename, 'r') as rules_file, \
+                open("%s-sorted.rule" % self.basename, 'w') as rules_sorted_file:
+            print("\n[*] Top 10 rules")
+            for (rule, count, share) in self.print_top10(Counter(rules_file), rules_sorted_file):
+                print("[+] %s - %d (%0.2f%%)" % (rule, count, share))
 
-        print("\n[*] Top 10 rules")
-        rules_i = 0
-        for (rule, count) in rules_counter.most_common():
-            rules_sorted_file.write(rule)
-            if rules_i < 10:
-                print("[+] %s - %d (%0.2f%%)" % (rule.rstrip('\r\n'), count, count * 100 / rule_counter_total))
-            rules_i += 1
+        with open("%s.word" % self.basename, 'r') as words_file, \
+                open("%s-sorted.word" % self.basename, 'w') as words_sorted_file:
+            print("\n[*] Top 10 words")
+            for (word, count, share) in self.print_top10(Counter(words_file), words_sorted_file):
+                print("[+] %s - %d (%0.2f%%)" % (word, count, share))
 
-        rules_file.close()
-        rules_sorted_file.close()
-
-        words_file = open("%s.word" % self.basename, 'r')
-        words_sorted_file = open("%s-sorted.word" % self.basename, 'w')
-        words_counter = Counter(words_file)
-        word_counter_total = sum(rules_counter.values())
-
-        print("\n[*] Top 10 words")
-        words_i = 0
-        for (word, count) in words_counter.most_common():
-            words_sorted_file.write(word)
-            if words_i < 10:
-                print("[+] %s - %d (%0.2f%%)" % (word.rstrip('\r\n'), count, count * 100 / word_counter_total))
-            words_i += 1
-
-        words_file.close()
-        words_sorted_file.close()
+    @staticmethod
+    def print_top10(counter, sorted_file):
+        """ Write every entry to sorted_file in frequency order and return the
+        top ten as (value, count, percent). The percentage is relative to this
+        counter's own total: rules and words are separate populations. """
+        total = sum(counter.values())
+        top = []
+        for i, (value, count) in enumerate(counter.most_common()):
+            sorted_file.write(value)
+            if i < 10:
+                top.append((value.rstrip('\r\n'), count, count * 100 / total if total else 0.0))
+        return top
 
     ############################################################################
     def verify_hashcat_rules(self, word, rules, password):
 
-        f = open("%s/test.rule" % HASHCAT_PATH, 'w')
-        f.write(" ".join(rules))
-        f.close()
+        binary = os.path.join(HASHCAT_PATH, HASHCAT_BINARY)
+        if not os.path.isfile(binary):
+            raise RuntimeError(
+                "--hashcat needs the hashcat binary at %s. Set HASHCAT_PATH / "
+                "HASHCAT_BINARY in rulegen.py to match your install." % binary)
 
-        f = open("%s/test.word" % HASHCAT_PATH, 'w')
-        f.write(word)
-        f.close()
+        rule_path = os.path.join(HASHCAT_PATH, "test.rule")
+        word_path = os.path.join(HASHCAT_PATH, "test.word")
 
-        p = subprocess.Popen(["%s/hashcat-cli64.bin" % HASHCAT_PATH, "-r", "%s/test.rule" % HASHCAT_PATH, "--stdout",
-                              "%s/test.word" % HASHCAT_PATH], stdout=subprocess.PIPE)
+        with open(rule_path, 'w') as f:
+            f.write(" ".join(rules))
+
+        with open(word_path, 'w') as f:
+            f.write(word)
+
+        p = subprocess.Popen([binary, "-r", rule_path, "--stdout", word_path], stdout=subprocess.PIPE)
         out, err = p.communicate()
-        out = out.strip()
+        out = out.decode('latin-1').strip()
 
         if out == password:
             hashcat_rules_str = " ".join(rules or [':'])
