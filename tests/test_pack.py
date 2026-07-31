@@ -294,6 +294,31 @@ def test_top10_percentages_use_their_own_total(rulegen_mod, tmp_path):
     assert sorted_path.read_text() == "alpha\nbeta\n"
 
 
+def test_rulegen_survives_pickling(rulegen_mod):
+    """multiprocessing uses 'spawn' on macOS and Windows, which pickles the
+    RuleGen instance to reach each worker. The lambda rule table and the native
+    Enchant handle cannot be pickled, so they must be rebuilt in the child --
+    otherwise no worker starts at all."""
+    # Round-trips an object built in this process, which is what spawn does;
+    # no external or untrusted pickle data is involved.
+    import pickle
+    rg = rulegen_mod.RuleGen()
+    clone = pickle.loads(pickle.dumps(rg))
+    assert clone.hashcat_rule[':']("abc") == "abc"
+    assert clone.hashcat_rule["u"]("abc") == "ABC"
+    assert clone.enchant is not None
+    assert clone.max_rule_len == rg.max_rule_len
+
+
+def test_truncate_and_extract_rules_are_distinct(rulegen_mod):
+    """The extract rule belongs under "x"; keying it "'" silently replaced
+    truncate and left "x" missing from the table."""
+    rg = rulegen_mod.RuleGen()
+    assert rg.hashcat_rule["'"]("password", 4) == "pass"
+    assert rg.hashcat_rule["x"]("password", 2, 3) == "ssw"
+    assert rg.hashcat_rule["O"]("password", 2, 3) == "paord"
+
+
 def test_hashcat_offsets_beyond_z_are_rejected(rulegen_mod):
     """Hashcat positions are 0-9A-Z; past that the old code emitted '[' and
     friends, producing rules that silently do the wrong thing."""
